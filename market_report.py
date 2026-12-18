@@ -2,6 +2,13 @@
 # -*- coding: utf-8 -*-
 """每日行情播报：国际现货黄金 + A股主要指数，推送到微信（Server酱 Turbo）。
 
+推送规则：
+- 周末（周六/周日）：黄金与A股均休市 → 整天跳过，不推送。
+- 工作日 + A股开市：黄金 + A股主要指数一起推。
+- 工作日 + A股休市（国内节假日）：只推黄金，跳过A股（伦敦金照常交易）。
+
+判断方式：用行情接口返回的 A股数据日期与今天比较，当天数据=开市，旧数据=休市。
+
 数据源（均为公开接口，无需 key）：
 - A股指数：腾讯财经 qt.gtimg.cn，失败时降级新浪
 - 国际现货黄金：新浪财经 hf_XAU
@@ -14,8 +21,7 @@ import os
 import sys
 import json
 import urllib.request
-import urllib.error
-from datetime import datetime, timezone, timedelta
+from datetime import datetime, timezone, timedelta, date
 
 CST = timezone(timedelta(hours=8))
 UA = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"}
@@ -34,8 +40,8 @@ def http_get(url, headers=None, decode="utf-8", timeout=15):
         return resp.read().decode(decode, errors="ignore")
 
 
-def fetch_a_shares():
-    """返回 (lines, note)。lines 为列表，note 说明数据时点/休市。"""
+def fetch_a_shares(today):
+    """返回 (lines, note, trade_date)。trade_date 为数据对应日期，失败为 None。"""
     # 主源：腾讯
     try:
         raw = http_get(
@@ -55,13 +61,11 @@ def fetch_a_shares():
         if lines:
             t = datetime.strptime(stamp, "%Y%m%d%H%M%S").replace(tzinfo=CST)
             note = "截至 " + t.strftime("%m-%d %H:%M")
-            if t.date() != datetime.now(CST).date():
-                note += "（非当日，可能休市）"
-            return lines, note
+            return lines, note, t.date()
     except Exception:
         pass
 
-    # 备源：新浪
+    # 备源：新浪（无精确日期字段，视作可推送，note 注明为最近交易日）
     try:
         sina_codes = ",".join("s_" + c for c, _ in INDEX_CODES)
         raw = http_get(
@@ -78,15 +82,15 @@ def fetch_a_shares():
             if len(f) >= 4:
                 lines.append(f"- {name}：{f[1]}，{f[2]}（{f[3]}%）")
         if lines:
-            return lines, "截至最近交易日（新浪）"
+            return lines, "截至最近交易日（新浪）", today
     except Exception:
         pass
 
-    return ["- A股指数：数据获取失败"], ""
+    return [], "", None
 
 
 def fetch_gold():
-    """国际现货黄金，返回 (line, note)。"""
+    """国际现货黄金，返回 (line, note) 或 (None, '')。"""
     try:
         raw = http_get(
             "https://hq.sinajs.cn/list=hf_XAU",
@@ -106,29 +110,39 @@ def fetch_gold():
             line = f"- 国际现货黄金（伦敦金）：{price:.2f} 美元/盎司"
         return line, "截至 " + tm
     except Exception:
-        return "- 国际现货黄金：数据获取失败", ""
+        return None, ""
 
 
-def build_message():
-    now = datetime.now(CST)
-    title = f"早间行情 {now.strftime('%m-%d')}"
+def build_message(now=None):
+    """返回 (title, desp)；周末休市时返回 None 表示不推送。"""
+    now = now or datetime.now(CST)
+    today = now.date()
+
+    # 周末：伦敦金与A股均休市，整天跳过
+    if now.weekday() >= 5:
+        return None
+
     gold_line, gold_note = fetch_gold()
-    idx_lines, idx_note = fetch_a_shares()
+    idx_lines, idx_note, trade_date = fetch_a_shares(today)
 
-    desp = [
-        f"**{now.strftime('%Y-%m-%d %H:%M')}**（北京时间）",
-        "",
-        "**黄金**",
-        gold_line,
-        (gold_note if gold_note else ""),
-        "",
-        "**A股主要指数**",
-        *idx_lines,
-        (idx_note if idx_note else ""),
-        "",
-        "_数据来源：新浪财经 / 腾讯财经，仅供参考_",
-    ]
-    return title, "\n".join(x for x in desp if x != "" or True)
+    desp = [f"**{now.strftime('%Y-%m-%d %H:%M')}**（北京时间）", "", "**黄金**"]
+    if gold_line:
+        desp += [gold_line]
+        if gold_note:
+            desp += [gold_note]
+    else:
+        desp += ["- 国际现货黄金：数据获取失败"]
+
+    # A股当天开市才播报；节假日休市则跳过并说明
+    if trade_date == today and idx_lines:
+        desp += ["", "**A股主要指数**", *idx_lines]
+        if idx_note:
+            desp += [idx_note]
+    else:
+        desp += ["", "_今日A股休市（节假日），仅播报黄金_"]
+
+    desp += ["", "_数据来源：新浪财经 / 腾讯财经，仅供参考_"]
+    return f"早间行情 {now.strftime('%m-%d')}", "\n".join(desp)
 
 
 def push(title, desp, key):
@@ -142,7 +156,11 @@ def push(title, desp, key):
 
 
 def main():
-    title, desp = build_message()
+    result = build_message()
+    if result is None:
+        print("今日为周末休市日，跳过推送。")
+        return
+    title, desp = result
     print(title)
     print(desp)
     if "--dry-run" in sys.argv:
